@@ -36,7 +36,7 @@ jobs:
             apk add --no-cache bash curl xz ca-certificates build-base pkgconf perl linux-headers zlib-dev zlib-static
             bash /work/scripts/build-aria2.sh linux /work/release
           '
-          file release/aria2-*-linux-x86_64 | grep 'statically linked'
+          file release/aria2-*-linux-x86_64 | grep -E 'static(ally|-pie) linked'
       - name: Test release backend
         run: |
           export PINION_ARIA2="$(realpath release/aria2-*-linux-x86_64)"
