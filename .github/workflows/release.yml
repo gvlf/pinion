@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinion-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PINION_RELEASE_REPOSITORY: ${{ github.repository }}
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  linux:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate tag and build Pinion
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          cargo build --locked --release
+          install -D target/release/pinion release/pinion-linux-x86_64
+      - name: Build static aria2
+        run: |
+          docker run --rm -v "$PWD:/work" alpine:3.25 sh -ec '
+            apk add --no-cache bash curl xz ca-certificates build-base pkgconf perl linux-headers zlib-dev zlib-static
+            bash /work/scripts/build-aria2.sh linux /work/release
+          '
+          file release/aria2-*-linux-x86_64 | grep 'statically linked'
+      - name: Test release backend
+        run: |
+          export PINION_ARIA2="$(realpath release/aria2-*-linux-x86_64)"
+          cargo test --locked -- --include-ignored
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinion-linux-x86_64
+          path: release/*
+          if-no-files-found: error
+
+  windows:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build portable Pinion
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/pinion.exe release/pinion-windows-x86_64.exe
+      - name: Fetch and verify the official Windows aria2
+        shell: bash
+        run: bash scripts/build-aria2.sh windows release
+      - name: Test release backend
+        shell: pwsh
+        run: |
+          $env:PINION_ARIA2 = (Get-ChildItem release/aria2-*-windows-x86_64.exe).FullName
+          cargo test --locked -- --include-ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinion-windows-x86_64
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pinion-*
+          merge-multiple: true
+          path: release
+      - name: Verify the assets and publish the release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          release_state=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>/dev/null || true)
+          if [ "$release_state" = false ]; then
+            exit 0
+          fi
+          if [ -z "$release_state" ]; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Pinion $GITHUB_REF_NAME" --generate-notes
+          fi
+          sha256sum pinion-* aria2-* openssl-* ARIA2-COPYING.txt > SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" ./* --clobber
+          gh api --paginate "repos/$GH_REPO/releases" --jq '.[]' > "$RUNNER_TEMP/releases.json"
+          release_id=$(jq -er --arg tag "$GITHUB_REF_NAME" 'select(.tag_name == $tag) | .id' "$RUNNER_TEMP/releases.json")
+          gh api "repos/$GH_REPO/releases/$release_id/assets" > "$RUNNER_TEMP/assets.json"
+          while read -r hash file; do
+            jq -e --arg name "$file" --arg digest "sha256:$hash" \
+              'any(.[]; .name == $name and .digest == $digest)' "$RUNNER_TEMP/assets.json" > /dev/null
+          done < SHA256SUMS
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

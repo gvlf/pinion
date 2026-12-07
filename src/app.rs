@@ -1,4 +1,10 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
     self, Align, Align2, Context, FontId, Key, Layout, Modifiers, Rect, RichText, ScrollArea,
@@ -8,6 +14,7 @@ use eframe::egui::{
 use crate::{
     appearance::{self, *},
     model::{Settings, Source, Status, Transfer, expand_path},
+    updates::{self, Available, Kind as UpdateKind, Updater},
     worker::{Action, Command, Connection, Event, Snapshot, Worker},
 };
 
@@ -71,6 +78,112 @@ struct Notice {
     until: Instant,
 }
 
+struct UpdatePanel {
+    updater: Updater,
+    available: Available,
+    busy: Option<String>,
+    error: Option<String>,
+    checked: bool,
+    restart_needed: bool,
+    app_installed: bool,
+}
+
+impl UpdatePanel {
+    fn new(context: &Context) -> std::io::Result<Self> {
+        let mut panel = Self {
+            updater: Updater::spawn(context.clone())?,
+            available: Available::default(),
+            busy: None,
+            error: None,
+            checked: false,
+            restart_needed: false,
+            app_installed: false,
+        };
+        if updates::enabled() {
+            panel.check();
+        }
+        Ok(panel)
+    }
+
+    fn check(&mut self) {
+        if self.busy.is_none() {
+            self.error = None;
+            if self.updater.check() {
+                self.busy = Some("Checking GitHub for updates…".into());
+            } else {
+                self.error =
+                    Some("The update worker stopped. Restart Pinion and try again.".into());
+            }
+        }
+    }
+
+    fn has_updates(&self) -> bool {
+        (!self.app_installed && self.available.app.is_some()) || self.available.aria.is_some()
+    }
+
+    fn show(&mut self, ui: &mut Ui) -> bool {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Updates").strong());
+            ui.label(RichText::new(format!("Pinion {}", env!("CARGO_PKG_VERSION"))).color(MUTED));
+        });
+        if !updates::enabled() {
+            ui.label(RichText::new("Updates are available in GitHub release builds.").color(MUTED));
+            return false;
+        }
+        if let Some(busy) = &self.busy {
+            ui.label(RichText::new(busy).color(AMBER));
+        }
+        if let Some(error) = &self.error {
+            ui.label(RichText::new(error).color(RED));
+        }
+        if self.checked
+            && !self.has_updates()
+            && self.busy.is_none()
+            && self.error.is_none()
+            && !self.restart_needed
+        {
+            ui.label(RichText::new("You’re up to date.").color(MUTED));
+        }
+        for candidate in [&self.available.app, &self.available.aria]
+            .into_iter()
+            .flatten()
+        {
+            if candidate.kind == UpdateKind::Pinion && self.app_installed {
+                continue;
+            }
+            let label = format!("Install {} {}", candidate.kind.label(), candidate.version);
+            if ui
+                .add_enabled(self.busy.is_none(), egui::Button::new(label))
+                .clicked()
+            {
+                self.error = None;
+                if self.updater.install(candidate.clone()) {
+                    self.busy = Some(format!(
+                        "Downloading {} {}…",
+                        candidate.kind.label(),
+                        candidate.version
+                    ));
+                } else {
+                    self.error =
+                        Some("The update worker stopped. Restart Pinion and try again.".into());
+                }
+            }
+        }
+        if ui
+            .add_enabled(self.busy.is_none(), egui::Button::new("Check for updates"))
+            .clicked()
+        {
+            self.check();
+        }
+        if self.restart_needed {
+            ui.label(RichText::new("Restart Pinion to use the installed update.").color(GREEN));
+            return ui.button("Restart Pinion").clicked();
+        }
+        false
+    }
+}
+
 pub struct Pinion {
     worker: Worker,
     snapshot: Snapshot,
@@ -80,10 +193,12 @@ pub struct Pinion {
     add: Option<AddForm>,
     settings: Option<SettingsForm>,
     notice: Option<Notice>,
+    updates: UpdatePanel,
+    restart: Arc<AtomicBool>,
 }
 
 impl Pinion {
-    pub fn new(context: &Context) -> std::io::Result<Self> {
+    pub fn new(context: &Context, restart: Arc<AtomicBool>) -> std::io::Result<Self> {
         appearance::apply(context);
         Ok(Self {
             worker: Worker::spawn(context.clone())?,
@@ -94,6 +209,8 @@ impl Pinion {
             add: None,
             settings: None,
             notice: None,
+            updates: UpdatePanel::new(context)?,
+            restart,
         })
     }
 
@@ -175,6 +292,53 @@ impl Pinion {
                 }
                 Event::ActionFinished(Err(error)) => self.notify(error, true),
                 Event::ActionFinished(Ok(_)) => {}
+            }
+        }
+        let updates: Vec<_> = self.updates.updater.events().collect();
+        for event in updates {
+            match event {
+                updates::Event::DownloadingAria(version) => {
+                    self.updates.busy = Some(format!("Downloading aria2 {version}…"))
+                }
+                updates::Event::AriaReady => {
+                    self.send(Command::ActivateAria);
+                }
+                updates::Event::Checked(result) => {
+                    self.updates.busy = None;
+                    match result {
+                        Ok(available) => {
+                            self.updates.checked = true;
+                            self.updates.available = *available;
+                            if self.snapshot.connection == Connection::NeedsAria {
+                                self.send(Command::ActivateAria);
+                            }
+                        }
+                        Err(error) => self.updates.error = Some(error),
+                    }
+                }
+                updates::Event::Installed(kind, result) => {
+                    self.updates.busy = None;
+                    match result {
+                        Ok(version) => {
+                            self.updates.restart_needed = true;
+                            match kind {
+                                UpdateKind::Pinion => {
+                                    self.updates.app_installed = true;
+                                    self.updates.available.app = None;
+                                }
+                                UpdateKind::Aria => self.updates.available.aria = None,
+                            }
+                            self.notify(
+                                format!(
+                                    "{} {version} installed. Restart Pinion to use it.",
+                                    kind.label()
+                                ),
+                                false,
+                            );
+                        }
+                        Err(error) => self.updates.error = Some(error),
+                    }
+                }
             }
         }
         if let Some(notice) = &self.notice {
@@ -270,6 +434,7 @@ impl Pinion {
                     let (text, color) = match &self.snapshot.connection {
                         Connection::Ready(version) => (format!("aria2 {version}"), GREEN),
                         Connection::Connecting => ("Starting aria2".into(), AMBER),
+                        Connection::NeedsAria => ("aria2 setup".into(), AMBER),
                         Connection::Unavailable(_) => ("aria2 offline".into(), RED),
                     };
                     ui.horizontal(|ui| {
@@ -320,6 +485,18 @@ impl Pinion {
             Connection::Connecting => {
                 ui.label(RichText::new("Starting the aria2 backend…").color(AMBER));
             }
+            Connection::NeedsAria => {
+                if let Some(busy) = &self.updates.busy {
+                    ui.label(RichText::new(busy).color(AMBER));
+                } else {
+                    if let Some(error) = &self.updates.error {
+                        ui.label(RichText::new(error).color(RED));
+                    }
+                    if ui.button("Retry aria2 setup").clicked() {
+                        self.updates.check();
+                    }
+                }
+            }
             Connection::Unavailable(reason) => {
                 let retry = card()
                     .inner_margin(10)
@@ -345,6 +522,19 @@ impl Pinion {
         }
         if let Some(warning) = &self.snapshot.warning {
             ui.label(RichText::new(warning).color(AMBER));
+        }
+        if self.updates.has_updates() || self.updates.restart_needed {
+            let message = if self.updates.has_updates() {
+                "Updates available"
+            } else {
+                "An update is ready to use"
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(message).color(ACCENT));
+                if ui.button("Review updates").clicked() {
+                    self.show_settings();
+                }
+            });
         }
         if let Some(notice) = &self.notice {
             ui.label(RichText::new(&notice.message).color(if notice.error { RED } else { GREEN }));
@@ -532,7 +722,7 @@ impl Pinion {
                 ui.add(egui::TextEdit::singleline(&mut form.directory).margin(vec2(8.0, 7.0)).desired_width(f32::INFINITY));
             });
             if let Some(error) = &form.error { ui.label(RichText::new(error).color(RED)); }
-            if !ready { ui.label(RichText::new("Reconnect aria2 before adding downloads.").color(AMBER)); }
+            if !ready { ui.label(RichText::new("Downloads are available once aria2 is ready.").color(AMBER)); }
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if form.pending { "Adding…" } else { "Add to queue" };
@@ -568,6 +758,7 @@ impl Pinion {
         };
         let mut cancel = false;
         let mut command = None;
+        let mut restart = false;
         let response = modal("settings").show(context, |ui| {
             ui.set_width(400.0);
             ui.label(RichText::new("Settings").size(23.0).strong());
@@ -588,6 +779,8 @@ impl Pinion {
             if let Some(error) = &form.error {
                 ui.label(RichText::new(error).color(RED));
             }
+            ui.add_space(6.0);
+            restart = self.updates.show(ui);
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if form.pending {
@@ -616,6 +809,10 @@ impl Pinion {
         });
         if !form.pending && (cancel || response.should_close()) {
             self.settings = None;
+        }
+        if restart {
+            self.restart.store(true, Ordering::Relaxed);
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if let Some(command) = command
             && !self.send(command)

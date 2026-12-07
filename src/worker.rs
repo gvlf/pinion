@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
@@ -14,6 +13,7 @@ use crate::{
     aria::{Aria, destination},
     model::{Request, Settings, Source, Status, Transfer},
     storage::{HISTORY_LIMIT, State, Storage},
+    updates,
 };
 
 #[cfg(test)]
@@ -25,6 +25,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(650);
 pub enum Connection {
     #[default]
     Connecting,
+    NeedsAria,
     Ready(String),
     Unavailable(String),
 }
@@ -50,6 +51,7 @@ pub enum Command {
     Configure(Settings),
     Open(PathBuf),
     Reconnect,
+    ActivateAria,
     Stop,
 }
 
@@ -119,6 +121,11 @@ fn run(inbox: Receiver<Command>, send: impl Fn(Event)) {
         match inbox.recv_timeout(POLL_INTERVAL) {
             Err(RecvTimeoutError::Disconnected) | Ok(Command::Stop) => break,
             Ok(Command::Reconnect) => connect(&mut engine, &mut snapshot, &send),
+            Ok(Command::ActivateAria) => {
+                if engine.as_ref().is_none_or(|engine| engine.aria.is_none()) {
+                    connect(&mut engine, &mut snapshot, &send);
+                }
+            }
             Ok(Command::Open(path)) => {
                 send(Event::ActionFinished(
                     open_path(&path).map_err(|error| format!("{error:#}")),
@@ -191,9 +198,11 @@ fn connect(engine: &mut Option<Engine>, snapshot: &mut Snapshot, send: &impl Fn(
         }
     }
     if let Some(engine) = engine.as_mut() {
-        let executable =
-            std::env::var_os("PINION_ARIA2").unwrap_or_else(|| OsString::from("aria2c"));
-        engine.connect(&executable);
+        match updates::aria_executable(&engine.storage.directory) {
+            Ok(Some(executable)) => engine.connect(executable.as_os_str()),
+            Ok(None) => engine.connection = Connection::NeedsAria,
+            Err(error) => engine.connection = Connection::Unavailable(format!("{error:#}")),
+        }
         publish(engine, snapshot, send);
     }
 }

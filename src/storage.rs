@@ -13,6 +13,25 @@ use crate::model::{Request, Settings, Transfer};
 
 pub const HISTORY_LIMIT: usize = 500;
 
+pub fn data_directory() -> Result<PathBuf> {
+    let dirs = ProjectDirs::from("", "", "Pinion")
+        .context("The system has no application data directory")?;
+    Ok(dirs.data_local_dir().to_owned())
+}
+
+pub fn ensure_data_directory(directory: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(directory)
+        .context("Create the Pinion data directory")
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct State {
@@ -28,22 +47,11 @@ pub struct Storage {
 
 impl Storage {
     pub fn open_default() -> Result<Self> {
-        let dirs = ProjectDirs::from("", "", "Pinion")
-            .context("The system has no application data directory")?;
-        Self::open(dirs.data_local_dir())
+        Self::open(&data_directory()?)
     }
 
     pub fn open(directory: &Path) -> Result<Self> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(directory)
-            .context("Create the Pinion data directory")?;
+        ensure_data_directory(directory)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
