@@ -45,7 +45,8 @@ pub fn apply(context: &egui::Context) {
     style.spacing.item_spacing = vec2(8.0, 8.0);
     style.spacing.button_padding = vec2(12.0, 7.0);
     style.spacing.interact_size.y = 31.0;
-    context.set_style(style);
+    context.set_theme(egui::Theme::Dark);
+    context.set_style_of(egui::Theme::Dark, style);
 }
 
 pub fn card() -> Frame {
